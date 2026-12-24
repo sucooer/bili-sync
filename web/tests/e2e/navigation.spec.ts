@@ -45,7 +45,7 @@ test('切换来源清空搜索词，批量重置锁定来源', async ({ page, se
 	await page.getByPlaceholder('查找收藏夹...').fill('1');
 	await page.getByRole('menuitem', { name: source.name }).click();
 	await expect(page).toHaveURL(/\/videos\?favorite=1$/);
-	await expect(page.getByPlaceholder('搜索视频标题或 BV 号..')).toHaveValue('');
+	await expect(page.getByPlaceholder('搜索视频标题、BV 号或 YouTube ID..')).toHaveValue('');
 	await page.getByText('重置筛选', { exact: true }).click();
 	await page.getByText('确认重置').click();
 	await expect

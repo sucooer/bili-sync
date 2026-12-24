@@ -181,7 +181,11 @@ async fn download_single_video(
             )
         })
         .collect::<Vec<(Upper<i64, &str>, PathBuf)>>();
-    let downloader = Downloader::new(bili_client.client.clone(), config.download_chunk_size, config.cdn_sorting);
+    let downloader = Downloader::new(
+        bili_client.client.clone(),
+        config.download_chunk_size,
+        config.cdn_sorting,
+    );
     let cx = DownloadContext::new(
         bili_client,
         video_source,

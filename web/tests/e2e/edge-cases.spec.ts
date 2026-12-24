@@ -40,7 +40,7 @@ test('旧筛选请求晚到也不能覆盖新列表', async ({ page }) => {
 		});
 	});
 	await page.goto('/videos?query=old');
-	const search = page.getByPlaceholder('搜索视频标题或 BV 号..');
+	const search = page.getByPlaceholder('搜索视频标题、BV 号或 YouTube ID..');
 	await expect(search).toHaveValue('old');
 	await search.fill('new');
 	await search.press('Enter');

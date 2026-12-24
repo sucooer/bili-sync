@@ -3,7 +3,7 @@ import { video } from '../fixtures';
 
 test('视频筛选贯穿 URL、详情和批量编辑，不传页码', async ({ page, server }) => {
 	await page.goto('/videos?favorite=1&created_from=2026-01-01T13%3A12');
-	const search = page.getByPlaceholder('搜索视频标题或 BV 号..');
+	const search = page.getByPlaceholder('搜索视频标题、BV 号或 YouTube ID..');
 	await search.fill('测试');
 	await search.press('Enter');
 	await expect(page).toHaveURL(/query=/);

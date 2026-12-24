@@ -711,7 +711,10 @@ pub async fn download_page(
         )
         .await
     {
-        error!("处理视频「{}」第 {} 页自动上传失败：{:#}", video_log_name, page_model.pid, e);
+        error!(
+            "处理视频「{}」第 {} 页自动上传失败：{:#}",
+            video_log_name, page_model.pid, e
+        );
     }
     if danmaku_succeeded {
         page_model.danmaku_last_synced_at = Some(chrono::Utc::now().naive_utc());
