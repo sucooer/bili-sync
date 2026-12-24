@@ -7,7 +7,6 @@ use bili_sync_entity::upper_vec::Upper;
 use bili_sync_entity::*;
 use futures::stream::{self, FuturesUnordered};
 use futures::{Stream, StreamExt, TryStreamExt};
-use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Alias, ExprTrait, Func};
 use sea_orm::{IntoSimpleExpr, TransactionTrait};
@@ -15,7 +14,7 @@ use tokio::fs;
 
 use crate::adapter::{VideoSource, VideoSourceEnum};
 use crate::auto_upload::upload_downloaded_file;
-use crate::bilibili::{BestStream, BiliClient, BiliError, Dimension, PageInfo, Video, VideoInfo};
+use crate::bilibili::{BiliClient, BiliError, Dimension, PageInfo, Video, VideoInfo};
 use crate::config::{ARGS, Config, PathSafeTemplate};
 use crate::downloader::Downloader;
 use crate::error::ExecutionStatus;
@@ -39,7 +38,7 @@ const VIDEO_PAGE_STATUS_OFFSET: usize = 4;
 #[allow(clippy::large_enum_variant)]
 enum VideoDetailUpdate {
     Invalid(i32),
-    Detail(Vec<page::ActiveModel>, video::ActiveModel),
+    Detail(Vec<PageInfo>, video::Model),
 }
 
 /// 完整地处理某个视频来源
@@ -150,8 +149,7 @@ pub async fn fetch_video_details(
     let mut tasks = stream::iter(videos_model)
         .map(|video_model| async move {
             let video = Video::new(bili_client, video_model.bvid.as_str(), &config.credential);
-            let info: Result<_> = async { Ok((video.get_tags().await?, video.get_view_info().await?)) }.await;
-            match info {
+            match tokio::try_join!(video.get_tags(), video.get_view_info()) {
                 Err(e) => {
                     error!(
                         "获取视频 {} - {} 的详细信息失败，错误为：{:#}",
@@ -167,19 +165,13 @@ pub async fn fetch_video_details(
                     let VideoInfo::Detail { pages, .. } = &mut view_info else {
                         unreachable!()
                     };
-                    // 构造 page model
                     let pages = std::mem::take(pages);
-                    let pages = pages
-                        .into_iter()
-                        .map(|p| p.into_active_model(video_model.id))
-                        .collect::<Vec<page::ActiveModel>>();
                     // 更新 video model 的各项有关属性
-                    let mut video_active_model = view_info.into_detail_model(video_model, config.try_upower_anyway);
-                    video_source.set_relation_id(&mut video_active_model);
-                    video_active_model.single_page = Set(Some(pages.len() == 1));
-                    video_active_model.tags = Set(Some(tags.into()));
-                    video_active_model.should_download = Set(video_source.rule().evaluate(&video_active_model, &pages));
-                    Some(VideoDetailUpdate::Detail(pages, video_active_model))
+                    let mut video = view_info.into_detail_model(video_model, config.try_upower_anyway);
+                    video.single_page = Some(pages.len() == 1);
+                    video.tags = Some(tags.into());
+                    video.should_download = video_source.rule().evaluate(&video, pages.iter().map(|p| p.duration));
+                    Some(VideoDetailUpdate::Detail(pages, video))
                 }
             }
         })
@@ -193,7 +185,7 @@ pub async fn fetch_video_details(
         details.into_iter().for_each(|detail| match detail {
             VideoDetailUpdate::Invalid(video_id) => invalid_video_ids.push(video_id),
             VideoDetailUpdate::Detail(video_pages, video) => {
-                pages.extend(video_pages);
+                pages.extend(video_pages.into_iter().map(|p| p.into_active_model(video.id)));
                 videos.push(video);
             }
         });
@@ -217,7 +209,11 @@ pub async fn download_unprocessed_videos(
     danmaku_update_video_ids: &HashSet<i32>,
 ) -> Result<DownloadNotifyInfo> {
     video_source.log_download_video_start();
-    let downloader = Downloader::new(bili_client.client.clone());
+    let downloader = Downloader::new(
+        bili_client.client.clone(),
+        config.download_chunk_size,
+        config.cdn_sorting,
+    );
     let source_filter_option = video_source
         .filter_option()
         .as_ref()
@@ -382,11 +378,11 @@ async fn prepare_danmaku_updates(
 }
 
 pub async fn download_video_pages(
-    video_model: video::Model,
+    mut video_model: video::Model,
     page_models: Vec<page::Model>,
     upper_uids: Vec<i64>,
     cx: DownloadContext<'_>,
-) -> Result<video::ActiveModel> {
+) -> Result<video::Model> {
     let video_log_name = compact_log_text(&video_model.name, 48);
     let mut status = VideoStatus::from(video_model.download_status);
     let separate_status = status.should_run();
@@ -480,11 +476,9 @@ pub async fn download_video_pages(
             bail!(e);
         }
     }
-    let mut video_active_model: video::ActiveModel = video_model.into();
-    video_active_model.tags.reset();
-    video_active_model.download_status = Set(status.into());
-    video_active_model.path = Set(base_path.to_string_lossy().to_string());
-    Ok(video_active_model)
+    video_model.download_status = status.into();
+    video_model.path = base_path.to_string_lossy().into_owned();
+    Ok(video_model)
 }
 
 /// 分发并执行分页下载任务，当且仅当所有分页成功下载或达到最大重试次数时返回 Ok，否则根据失败原因返回对应的错误
@@ -510,8 +504,7 @@ pub async fn dispatch_download_page(
                     // 在过去的实现中，此处仅仅根据 page_download_status 的最高标志位来判断，如果最高标志位是 true 则认为完成
                     // 这样会导致即使分页中有失败到 MAX_RETRY 的情况，视频层的分页下载状态也会被认为是 Succeeded，不够准确
                     // 新版本实现会将此处取值为所有子任务状态的最小值，这样只有所有分页的子任务全部成功时才会认为视频层的分页下载状态是 Succeeded
-                    let page_download_status = model.download_status.try_as_ref().expect("download_status must be set");
-                    let separate_status: [u32; 5] = PageStatus::from(*page_download_status).into();
+                    let separate_status: [u32; 5] = PageStatus::from(model.download_status).into();
                     for status in separate_status {
                         target_status = target_status.min(status);
                     }
@@ -539,13 +532,13 @@ pub async fn dispatch_download_page(
     Ok(ExecutionStatus::Fixed(target_status))
 }
 
-/// 下载某个分页，未发生风控且正常运行时返回 Ok(Page::ActiveModel)，其中 status 字段存储了新的下载状态，发生风控时返回 DownloadAbortError
+/// 下载分页并返回更新了下载状态的分页模型，发生风控时返回错误
 pub async fn download_page(
     video_model: &video::Model,
-    page_model: page::Model,
+    mut page_model: page::Model,
     base_path: &Path,
     cx: DownloadContext<'_>,
-) -> Result<page::ActiveModel> {
+) -> Result<page::Model> {
     let video_log_name = compact_log_text(&video_model.name, 48);
     let mut status = PageStatus::from(page_model.download_status);
     let separate_status = status.should_run();
@@ -705,27 +698,25 @@ pub async fn download_page(
             bail!(e);
         }
     }
-    let (page_id, page_pid) = (page_model.id, page_model.pid);
-    let mut page_active_model: page::ActiveModel = page_model.into();
-    page_active_model.download_status = Set(status.into());
-    page_active_model.path = Set(Some(video_path.to_string_lossy().to_string()));
+    page_model.download_status = status.into();
+    page_model.path = Some(video_path.to_string_lossy().into_owned());
     if status.get_completed()
         && let Err(e) = upload_downloaded_file(
             cx.connection,
             &cx.config.auto_upload,
             video_model.id,
-            page_id,
+            page_model.id,
             base_path.parent().context("invalid video base path")?,
             &video_path,
         )
         .await
     {
-        error!("处理视频「{}」第 {} 页自动上传失败：{:#}", video_log_name, page_pid, e);
+        error!("处理视频「{}」第 {} 页自动上传失败：{:#}", video_log_name, page_model.pid, e);
     }
     if danmaku_succeeded {
-        page_active_model.danmaku_last_synced_at = Set(Some(chrono::Utc::now().naive_utc()));
+        page_model.danmaku_last_synced_at = Some(chrono::Utc::now().naive_utc());
     }
-    Ok(page_active_model)
+    Ok(page_model)
 }
 
 pub async fn fetch_page_poster(
@@ -750,9 +741,7 @@ pub async fn fetch_page_poster(
             None => video_model.cover.as_str(),
         }
     };
-    cx.downloader
-        .fetch(url, &poster_path, &cx.config.concurrent_limit.download)
-        .await?;
+    cx.downloader.fetch_image(url, &poster_path).await?;
     if let Some(fanart_path) = fanart_path {
         fs::copy(&poster_path, &fanart_path).await?;
     }
@@ -774,42 +763,7 @@ pub async fn fetch_page_video(
         .get_page_analyzer(page_info)
         .await?
         .best_stream(cx.filter_option)?;
-    match streams {
-        BestStream::Mixed(mix_stream) => {
-            cx.downloader
-                .multi_fetch(
-                    &mix_stream.urls(cx.config.cdn_sorting),
-                    page_path,
-                    &cx.config.concurrent_limit.download,
-                )
-                .await?
-        }
-        BestStream::VideoAudio {
-            video: video_stream,
-            audio: None,
-        } => {
-            cx.downloader
-                .multi_fetch(
-                    &video_stream.urls(cx.config.cdn_sorting),
-                    page_path,
-                    &cx.config.concurrent_limit.download,
-                )
-                .await?
-        }
-        BestStream::VideoAudio {
-            video: video_stream,
-            audio: Some(audio_stream),
-        } => {
-            cx.downloader
-                .multi_fetch_and_merge(
-                    &video_stream.urls(cx.config.cdn_sorting),
-                    &audio_stream.urls(cx.config.cdn_sorting),
-                    page_path,
-                    &cx.config.concurrent_limit.download,
-                )
-                .await?
-        }
-    }
+    cx.downloader.fetch_video(&streams, page_path).await?;
     Ok(ExecutionStatus::Succeeded)
 }
 
@@ -885,9 +839,7 @@ pub async fn fetch_video_poster(
     if !should_run {
         return Ok(ExecutionStatus::Skipped);
     }
-    cx.downloader
-        .fetch(&video_model.cover, &poster_path, &cx.config.concurrent_limit.download)
-        .await?;
+    cx.downloader.fetch_image(&video_model.cover, &poster_path).await?;
     fs::copy(&poster_path, &fanart_path).await?;
     Ok(ExecutionStatus::Succeeded)
 }
@@ -904,11 +856,7 @@ pub async fn fetch_upper_face(
         .iter()
         .map(|(upper, base_path)| async move {
             cx.downloader
-                .fetch(
-                    upper.face,
-                    &base_path.join("folder.jpg"),
-                    &cx.config.concurrent_limit.download,
-                )
+                .fetch_image(upper.face, &base_path.join("folder.jpg"))
                 .await?;
             Ok::<(), anyhow::Error>(())
         })

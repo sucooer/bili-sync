@@ -6,8 +6,6 @@ use bili_sync_entity::upper_vec::Upper;
 use bili_sync_entity::{page, video, watch_later};
 use futures::StreamExt;
 use regex::Regex;
-use sea_orm::ActiveValue::Set;
-use sea_orm::TryIntoModel;
 
 use crate::adapter::{VideoSource, VideoSourceEnum};
 use crate::bilibili::{BiliClient, BiliError, Video, VideoInfo};
@@ -17,6 +15,7 @@ use crate::error::ExecutionStatus;
 use crate::utils::compact_log_text;
 use crate::utils::download_context::DownloadContext;
 use crate::utils::format_arg::video_format_args;
+use crate::utils::model::update_pages_model;
 use crate::utils::status::{STATUS_OK, VideoStatus};
 use crate::workflow::{download_page, fetch_upper_face, fetch_video_poster, generate_upper_nfo, generate_video_nfo};
 
@@ -101,10 +100,10 @@ pub async fn download_video_by_bvid(
         ..Default::default()
     };
     let mut video_active_model = view_info.into_detail_model(base_model, config.try_upower_anyway);
-    video_active_model.single_page = Set(Some(pages.len() == 1));
-    video_active_model.tags = Set(Some(tags.into()));
-    video_active_model.should_download = Set(true);
-    let video_model = video_active_model.try_into_model()?;
+    video_active_model.single_page = Some(pages.len() == 1);
+    video_active_model.tags = Some(tags.into());
+    video_active_model.should_download = true;
+    let video_model = video_active_model;
     if !video_model.valid {
         bail!("该视频当前不可下载（可能是番剧跳转、失效或受充电专享限制）");
     }
@@ -182,7 +181,7 @@ async fn download_single_video(
             )
         })
         .collect::<Vec<(Upper<i64, &str>, PathBuf)>>();
-    let downloader = Downloader::new(bili_client.client.clone());
+    let downloader = Downloader::new(bili_client.client.clone(), config.download_chunk_size, config.cdn_sorting);
     let cx = DownloadContext::new(
         bili_client,
         video_source,
@@ -261,15 +260,15 @@ async fn dispatch_manual_download_page(
         .map(|page_model| download_page(video_model, page_model, base_path, cx))
         .buffer_unordered(cx.config.concurrent_limit.page);
     let mut target_status = STATUS_OK;
+    let mut models = Vec::new();
     while let Some(res) = tasks.next().await {
         let model = res?;
-        let separate_status: [u32; 5] = crate::utils::status::PageStatus::from(
-            *model.download_status.try_as_ref().expect("download_status must be set"),
-        )
-        .into();
+        let separate_status: [u32; 5] = crate::utils::status::PageStatus::from(model.download_status).into();
         for status in separate_status {
             target_status = target_status.min(status);
         }
+        models.push(model);
     }
+    update_pages_model(models, cx.connection).await?;
     Ok(ExecutionStatus::Fixed(target_status))
 }

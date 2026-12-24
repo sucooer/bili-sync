@@ -20,6 +20,7 @@ impl Client {
     pub fn new() -> Self {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
+            #[expect(deprecated, reason = "保留 ring 以兼容旧版 Linux 内核，见 #609")]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .expect("Failed to install rustls crypto provider");
@@ -38,6 +39,7 @@ impl Client {
             reqwest::Client::builder()
                 .default_headers(headers)
                 .dns_resolver(FallbackDnsResolver::default())
+                .referer(false)
                 .gzip(true)
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(10))

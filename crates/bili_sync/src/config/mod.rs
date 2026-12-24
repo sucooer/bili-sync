@@ -11,7 +11,7 @@ pub use crate::config::current::{CONFIG_DIR, Config, default_manual_download_roo
 pub(crate) use crate::config::default::default_bind_address;
 pub use crate::config::handlebar::TEMPLATE;
 pub use crate::config::item::{
-    AutoUploadOption, ConcurrentDownloadLimit, DanmakuUpdateMilestone, NFOTimeType, OpenListAuth, PathSafeTemplate,
+    AutoUploadOption, DanmakuUpdateMilestone, NFOTimeType, OpenListAuth, PathSafeTemplate,
     RateLimit, Trigger, YoutubeSkipOption, YoutubeVideoFormat,
 };
 pub use crate::config::versioned_cache::VersionedCache;
